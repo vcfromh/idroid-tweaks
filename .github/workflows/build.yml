@@ -1,0 +1,42 @@
+name: build-fppersona
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/FPPersonaBypass.c'
+      - 'packaging/fppersona/**'
+      - 'scripts/build_deb.py'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build arm64e dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -lobjc -install_name /usr/lib/TweakInject/FPPersonaBypass.dylib -o FPPersonaBypass.dylib src/FPPersonaBypass.c
+          codesign --force --sign - --timestamp=none FPPersonaBypass.dylib
+          lipo -info FPPersonaBypass.dylib
+          otool -hv FPPersonaBypass.dylib
+          codesign -dv --verbose=4 FPPersonaBypass.dylib 2>&1 | head -40
+
+      - name: Build deb
+        run: python3 scripts/build_deb.py FPPersonaBypass.dylib dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FPPersonaBypass-1.0.1
+          path: |
+            FPPersonaBypass.dylib
+            dist/*.deb
+          if-no-files-found: error

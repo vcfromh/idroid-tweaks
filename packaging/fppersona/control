@@ -1,0 +1,9 @@
+Package: dev.idroid.fppersona
+Name: FileProvider Persona Bypass
+Version: 1.0.1
+Architecture: iphoneos-arm64
+Description: Keeps fileproviderd alive when it sees NSFileProviderInternalError code 18 (persona changed).
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 15.0)
