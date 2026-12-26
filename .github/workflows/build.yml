@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -lobjc -install_name /usr/lib/TweakInject/FPPersonaBypass.dylib -o FPPersonaBypass.dylib src/FPPersonaBypass.c
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -lobjc -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/TweakInject/FPPersonaBypass.dylib -o FPPersonaBypass.dylib src/FPPersonaBypass.c
           codesign --force --sign - --timestamp=none FPPersonaBypass.dylib
           lipo -info FPPersonaBypass.dylib
           otool -hv FPPersonaBypass.dylib
