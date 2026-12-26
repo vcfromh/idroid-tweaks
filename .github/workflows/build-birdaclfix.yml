@@ -1,0 +1,42 @@
+name: build-birdaclfix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/BirdACLFix.c'
+      - 'packaging/birdaclfix/**'
+      - 'scripts/build_birdaclfix_deb.py'
+      - '.github/workflows/build-birdaclfix.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build arm64e dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/TweakInject/BirdACLFix.dylib -o BirdACLFix.dylib src/BirdACLFix.c
+          codesign --force --sign - --timestamp=none BirdACLFix.dylib
+          lipo -info BirdACLFix.dylib
+          otool -hv BirdACLFix.dylib
+          codesign -dv --verbose=4 BirdACLFix.dylib 2>&1 | head -40
+
+      - name: Build deb
+        run: python3 scripts/build_birdaclfix_deb.py BirdACLFix.dylib dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BirdACLFix-1.0.1
+          path: |
+            BirdACLFix.dylib
+            dist/*.deb
+          if-no-files-found: error

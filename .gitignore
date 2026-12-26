@@ -1,6 +1,7 @@
 dist/
-__pycache__/
+artifacts/
 *.dylib
 *.deb
 *.o
+__pycache__/
 .DS_Store

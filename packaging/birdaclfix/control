@@ -1,0 +1,9 @@
+Package: dev.idroid.birdaclfix
+Name: Bird ACL Fix
+Version: 1.0.1
+Architecture: iphoneos-arm64
+Description: Makes ACL setter calls succeed in iCloudDriveCore bird so Files can initialize its local FPFS domain under iDroid.
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 15.0)
