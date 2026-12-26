@@ -45,7 +45,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IslandOffset-1.1.0
+          name: IslandOffset-1.1.1
           path: |
             IslandOffset.dylib
             dist/*.deb
