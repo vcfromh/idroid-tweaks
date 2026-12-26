@@ -8,8 +8,8 @@
 //   - UISDisplaySingleRectShape -rect                           (top exclusion area)
 //
 // Preferences (com.idroid.islandoffset):
-//   islandOffset  double, points, negative = up (default -1.5)
-//   barOffset     double, optional; defaults to islandOffset
+//   islandOffset  double, points, negative = up (default 0)
+//   barOffset     double, optional; defaults to islandOffset (default 0)
 // Legacy text fallback: /var/mobile/Media/iDroidIslandOffset
 //   line 1 = islandOffset, optional line 2 = barOffset
 // Changes take effect after a SpringBoard restart.
@@ -29,8 +29,8 @@ static const char *kConfigPath = "/var/mobile/Media/iDroidIslandOffset";
 static const char *kLogPath = "/var/mobile/Media/iDroidIslandOffset.log";
 static const char *kChangedNote = "com.idroid.islandoffset.changed";
 
-static double gIslandOffset = -1.5;
-static double gBarOffset = -1.5;
+static double gIslandOffset = 0.0;
+static double gBarOffset = 0.0;
 
 struct Insets { double top, leading, bottom, trailing; };
 struct Box { double x, y, width, height; };
@@ -95,6 +95,21 @@ static bool pref_number(CFStringRef key, double *out) {
             *out = clamp_value(d);
             ok = true;
         }
+    } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        const char *s = CFStringGetCStringPtr((CFStringRef)value, kCFStringEncodingUTF8);
+        char buf[64];
+        if (!s) {
+            if (CFStringGetCString((CFStringRef)value, buf, sizeof buf, kCFStringEncodingUTF8)) s = buf;
+        }
+        if (s) {
+            char *end = NULL;
+            double d = strtod(s, &end);
+            while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+            if (end != s && end && *end == '\0' && isfinite(d)) {
+                *out = clamp_value(d);
+                ok = true;
+            }
+        }
     }
     CFRelease(value);
     return ok;
@@ -111,7 +126,7 @@ static void load_config(void) {
         if (!haveIsland && fileHaveIsland) { island = fileIsland; haveIsland = true; }
         if (!haveBar && fileHaveBar) { bar = fileBar; haveBar = true; }
     }
-    if (!haveIsland) island = -1.5;
+    if (!haveIsland) island = 0.0;
     if (!haveBar) bar = island;
     gIslandOffset = clamp_value(island);
     gBarOffset = clamp_value(bar);
