@@ -1,0 +1,9 @@
+Package: dev.idroid.islandoffset
+Name: Dynamic Island Offset
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Fine-tune the vertical position of iDroid's iOS Dynamic Island in SpringBoard.
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 15.0)
