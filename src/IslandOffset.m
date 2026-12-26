@@ -7,12 +7,14 @@
 //   - SBUISystemApertureLayoutMetrics -minimumScreenEdgeInsets  (top of sensor region)
 //   - UISDisplaySingleRectShape -rect                           (top exclusion area)
 //
-// Configuration file (plain text, points, negative = up):
-//   /var/mobile/Media/iDroidIslandOffset
-//     line 1: island offset (default -1.5)
-//     line 2: optional bar/exclusion-area offset (default = line 1)
-// Values are clamped to [-20, 20]. Changes take effect after a SpringBoard restart.
+// Preferences (com.idroid.islandoffset):
+//   islandOffset  double, points, negative = up (default -1.5)
+//   barOffset     double, optional; defaults to islandOffset
+// Legacy text fallback: /var/mobile/Media/iDroidIslandOffset
+//   line 1 = islandOffset, optional line 2 = barOffset
+// Changes take effect after a SpringBoard restart.
 
+#import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <math.h>
@@ -22,8 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char *kDomain = "com.idroid.islandoffset";
 static const char *kConfigPath = "/var/mobile/Media/iDroidIslandOffset";
 static const char *kLogPath = "/var/mobile/Media/iDroidIslandOffset.log";
+static const char *kChangedNote = "com.idroid.islandoffset.changed";
 
 static double gIslandOffset = -1.5;
 static double gBarOffset = -1.5;
@@ -45,20 +49,25 @@ static void log_line(const char *fmt, ...) {
     fclose(f);
 }
 
+static double clamp_value(double v) {
+    if (!isfinite(v)) return 0;
+    if (v < -20) return -20;
+    if (v > 20) return 20;
+    return v;
+}
+
 static bool parse_number(const char *p, const char **rest, double *out) {
     while (*p == ' ' || *p == '\t' || *p == ',') p++;
     if (!*p || *p == '\r' || *p == '\n' || *p == '#') return false;
     char *end = NULL;
     double v = strtod(p, &end);
     if (end == p || !isfinite(v)) return false;
-    if (v < -20) v = -20;
-    if (v > 20) v = 20;
-    *out = v;
+    *out = clamp_value(v);
     *rest = end;
     return true;
 }
 
-static void load_config(void) {
+static void read_legacy_file(double *island, double *bar, bool *haveIsland, bool *haveBar) {
     FILE *f = fopen(kConfigPath, "r");
     if (!f) return;
     char buf[256] = {0};
@@ -68,9 +77,50 @@ static void load_config(void) {
     const char *p = buf;
     double first = 0, second = 0;
     if (!parse_number(p, &p, &first)) return;
-    gIslandOffset = first;
-    gBarOffset = first;
-    if (parse_number(p, &p, &second)) gBarOffset = second;
+    *island = first;
+    *haveIsland = true;
+    if (parse_number(p, &p, &second)) {
+        *bar = second;
+        *haveBar = true;
+    }
+}
+
+static bool pref_number(CFStringRef key, double *out) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(key, CFSTR("com.idroid.islandoffset"));
+    if (!value) return false;
+    bool ok = false;
+    if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        double d = 0;
+        if (CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &d)) {
+            *out = clamp_value(d);
+            ok = true;
+        }
+    }
+    CFRelease(value);
+    return ok;
+}
+
+static void load_config(void) {
+    double island = NAN, bar = NAN;
+    bool haveIsland = pref_number(CFSTR("islandOffset"), &island);
+    bool haveBar = pref_number(CFSTR("barOffset"), &bar);
+    if (!haveIsland || !haveBar) {
+        double fileIsland = NAN, fileBar = NAN;
+        bool fileHaveIsland = false, fileHaveBar = false;
+        read_legacy_file(&fileIsland, &fileBar, &fileHaveIsland, &fileHaveBar);
+        if (!haveIsland && fileHaveIsland) { island = fileIsland; haveIsland = true; }
+        if (!haveBar && fileHaveBar) { bar = fileBar; haveBar = true; }
+    }
+    if (!haveIsland) island = -1.5;
+    if (!haveBar) bar = island;
+    gIslandOffset = clamp_value(island);
+    gBarOffset = clamp_value(bar);
+}
+
+static void prefs_changed(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                          const void *object, CFDictionaryRef info) {
+    load_config();
+    log_line("prefs island=%.2f bar=%.2f", gIslandOffset, gBarOffset);
 }
 
 static struct Insets adjusted_insets(id self, SEL cmd) {
@@ -89,18 +139,16 @@ static struct Box adjusted_rect(id self, SEL cmd) {
     return value;
 }
 
-static bool replace_method(Class cls, const char *name, const char *type, IMP replacement, IMP *old) {
-    if (!cls) return false;
+static void *replace_method(Class cls, const char *name, const char *type, IMP replacement) {
+    if (!cls) return NULL;
     Method method = class_getInstanceMethod(cls, sel_registerName(name));
-    if (!method) return false;
+    if (!method) return NULL;
     const char *encoding = method_getTypeEncoding(method);
     if (type && (!encoding || strcmp(encoding, type) != 0)) {
         log_line("skip %s.%s: encoding %s", class_getName(cls), name, encoding ?: "(null)");
-        return false;
+        return NULL;
     }
-    *old = method_getImplementation(method);
-    method_setImplementation(method, replacement);
-    return true;
+    return (void *)method_setImplementation(method, replacement);
 }
 
 __attribute__((constructor)) static void init_islandoffset(void) {
@@ -108,16 +156,17 @@ __attribute__((constructor)) static void init_islandoffset(void) {
 
     Class metrics = objc_getClass("SBUISystemApertureLayoutMetrics");
     Class shape = objc_getClass("UISDisplaySingleRectShape");
-    IMP oldInsets = NULL, oldRect = NULL;
 
-    bool insetHooked = replace_method(metrics, "minimumScreenEdgeInsets",
-        "{NSDirectionalEdgeInsets=dddd}16@0:8", (IMP)adjusted_insets, &oldInsets);
-    if (insetHooked) gOrigInsets = (struct Insets (*)(id, SEL))oldInsets;
+    gOrigInsets = (struct Insets (*)(id, SEL))replace_method(metrics, "minimumScreenEdgeInsets",
+        "{NSDirectionalEdgeInsets=dddd}16@0:8", (IMP)adjusted_insets);
+    gOrigRect = (struct Box (*)(id, SEL))replace_method(shape, "rect",
+        "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", (IMP)adjusted_rect);
 
-    bool rectHooked = replace_method(shape, "rect",
-        "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", (IMP)adjusted_rect, &oldRect);
-    if (rectHooked) gOrigRect = (struct Box (*)(id, SEL))oldRect;
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+        prefs_changed, CFSTR("com.idroid.islandoffset.changed"), NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
 
     log_line("loaded island=%.2f bar=%.2f metrics=%d shape=%d insetHooked=%d rectHooked=%d",
-             gIslandOffset, gBarOffset, metrics != nil, shape != nil, insetHooked, rectHooked);
+             gIslandOffset, gBarOffset, metrics != nil, shape != nil,
+             gOrigInsets != NULL, gOrigRect != NULL);
 }

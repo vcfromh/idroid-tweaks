@@ -29,23 +29,32 @@ def ar_member(name, payload):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit('usage: build_islandoffset_deb.py <dylib> <out-dir>')
+    if len(sys.argv) != 4:
+        raise SystemExit('usage: build_islandoffset_deb.py <dylib> <prefs-bundle-dir> <out-dir>')
     dylib_path = Path(sys.argv[1])
-    out_dir = Path(sys.argv[2])
+    bundle_dir = Path(sys.argv[2])
+    out_dir = Path(sys.argv[3])
     root = Path(__file__).resolve().parent.parent
     control = (root / 'packaging/islandoffset/control').read_bytes()
     plist = (root / 'packaging/islandoffset/IslandOffset.plist').read_bytes()
+    entry = (root / 'packaging/islandoffset/IslandOffsetPrefs.plist').read_bytes()
     dylib = dylib_path.read_bytes()
-    control_tar = tar_gz([('./control', control, 0o644)])
-    data_tar = tar_gz([
+    entries = [
         ('./var/jb/Library/MobileSubstrate/DynamicLibraries/IslandOffset.dylib', dylib, 0o755),
         ('./var/jb/Library/MobileSubstrate/DynamicLibraries/IslandOffset.plist', plist, 0o644),
-    ])
+        ('./var/jb/Library/PreferenceLoader/Preferences/IslandOffsetPrefs.plist', entry, 0o644),
+    ]
+    for path in sorted(bundle_dir.rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(bundle_dir).as_posix()
+            entries.append((f'./var/jb/Library/PreferenceBundles/IslandOffsetPrefs.bundle/{rel}',
+                            path.read_bytes(), 0o755 if rel == 'IslandOffsetPrefs' else 0o644))
+    control_tar = tar_gz([('./control', control, 0o644)])
+    data_tar = tar_gz(entries)
     deb = (b'!<arch>\n' + ar_member('debian-binary', b'2.0\n')
            + ar_member('control.tar.gz', control_tar) + ar_member('data.tar.gz', data_tar))
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / 'dev.idroid.islandoffset_1.0.0_iphoneos-arm64.deb'
+    out = out_dir / 'dev.idroid.islandoffset_1.1.0_iphoneos-arm64.deb'
     out.write_bytes(deb)
     print(f'wrote {out} ({len(deb)} bytes)')
 
