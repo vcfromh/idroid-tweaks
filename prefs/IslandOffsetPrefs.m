@@ -22,6 +22,7 @@
 
 @interface PSListController : UIViewController
 - (NSArray *)specifiers;
+- (void)setSpecifiers:(NSArray *)specifiers;
 - (void)reloadSpecifiers;
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier;
 - (id)readPreferenceValue:(PSSpecifier *)specifier;
@@ -98,6 +99,9 @@ static NSString *format_value(double value) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"灵动岛位置";
+    if ([super specifiers].count == 0) {
+        [self setSpecifiers:[self buildSpecifiers]];
+    }
 }
 
 - (PSSpecifier *)buttonNamed:(NSString *)name action:(SEL)action {
@@ -116,7 +120,7 @@ static NSString *format_value(double value) {
     return group;
 }
 
-- (NSArray *)specifiers {
+- (NSArray *)buildSpecifiers {
     NSMutableArray *rows = [NSMutableArray array];
     double island = read_pref(@"islandOffset", -1.5);
     double bar = read_pref(@"barOffset", island);
@@ -130,6 +134,20 @@ static NSString *format_value(double value) {
     [rows addObject:[self groupNamed:nil footer:nil]];
     [rows addObject:[self buttonNamed:@"恢复默认（-1.5 / -1.5）" action:@selector(resetDefaults:)]];
     return rows;
+}
+
+- (NSArray *)specifiers {
+    NSArray *specs = [super specifiers];
+    if (specs.count == 0) {
+        specs = [self buildSpecifiers];
+        [self setSpecifiers:specs];
+    }
+    return specs;
+}
+
+- (void)refreshRows {
+    [self setSpecifiers:[self buildSpecifiers]];
+    [self reloadSpecifiers];
 }
 
 - (void)promptForTitle:(NSString *)title current:(double)current save:(void (^)(double value))save {
@@ -155,7 +173,7 @@ static NSString *format_value(double value) {
             return;
         }
         save(clamp_value(value));
-        [self reloadSpecifiers];
+        [self refreshRows];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -178,7 +196,7 @@ static NSString *format_value(double value) {
 - (void)resetDefaults:(PSSpecifier *)sender {
     write_pref(@"islandOffset", -1.5);
     write_pref(@"barOffset", -1.5);
-    [self reloadSpecifiers];
+    [self refreshRows];
 }
 
 @end
