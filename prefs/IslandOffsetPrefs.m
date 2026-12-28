@@ -34,7 +34,6 @@
 @end
 
 static NSString *const kDomain = @"com.idroid.islandoffset";
-static NSString *const kConfigPath = @"/var/mobile/Media/iDroidIslandOffset";
 static NSString *const kChangedNote = @"com.idroid.islandoffset.changed";
 
 static double clamp_value(double v) {
@@ -58,17 +57,6 @@ static BOOL parse_number(NSString *text, double *out) {
     if (![scanner scanDouble:&v] || !scanner.isAtEnd || !isfinite(v)) return NO;
     *out = v;
     return YES;
-}
-
-static double read_file_double(NSString *key, double fallback) {
-    NSString *text = [NSString stringWithContentsOfFile:kConfigPath encoding:NSUTF8StringEncoding error:nil];
-    if (!text) return fallback;
-    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
-    NSInteger index = [key isEqualToString:@"barOffset"] ? 1 : 0;
-    if (lines.count <= (NSUInteger)index) return fallback;
-    double v = 0;
-    if (!parse_number([lines objectAtIndex:(NSUInteger)index], &v)) return fallback;
-    return clamp_value(v);
 }
 
 static BOOL read_pref_raw(NSString *key, double *out) {
@@ -96,8 +84,6 @@ static BOOL read_pref_raw(NSString *key, double *out) {
 static double read_pref(NSString *key, double fallback) {
     double v = 0;
     if (read_pref_raw(key, &v)) return v;
-    double legacy = read_file_double(key, NAN);
-    if (isfinite(legacy)) return legacy;
     if ([key isEqualToString:@"barOffset"]) return read_pref(@"islandOffset", fallback);
     return fallback;
 }
@@ -110,8 +96,6 @@ static void write_prefs(double island, double bar) {
     CFPreferencesSetAppValue(CFSTR("islandOffset"), (__bridge CFNumberRef)islandNumber, (__bridge CFStringRef)kDomain);
     CFPreferencesSetAppValue(CFSTR("barOffset"), (__bridge CFNumberRef)barNumber, (__bridge CFStringRef)kDomain);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
-    NSString *legacy = [NSString stringWithFormat:@"%.3f\n%.3f\n", island, bar];
-    [legacy writeToFile:kConfigPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFNotificationName)kChangedNote, NULL, NULL, true);
 }

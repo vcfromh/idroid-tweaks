@@ -10,8 +10,6 @@
 // Preferences (com.idroid.islandoffset):
 //   islandOffset  double, points, negative = up (default 0)
 //   barOffset     double, optional; defaults to islandOffset (default 0)
-// Legacy text fallback: /var/mobile/Media/iDroidIslandOffset
-//   line 1 = islandOffset, optional line 2 = barOffset
 // Changes take effect after a SpringBoard restart.
 
 #import <Foundation/Foundation.h>
@@ -25,7 +23,6 @@
 #include <string.h>
 
 static const char *kDomain = "com.idroid.islandoffset";
-static const char *kConfigPath = "/var/mobile/Media/iDroidIslandOffset";
 static const char *kLogPath = "/var/mobile/Media/iDroidIslandOffset.log";
 static const char *kChangedNote = "com.idroid.islandoffset.changed";
 
@@ -54,35 +51,6 @@ static double clamp_value(double v) {
     if (v < -20) return -20;
     if (v > 20) return 20;
     return v;
-}
-
-static bool parse_number(const char *p, const char **rest, double *out) {
-    while (*p == ' ' || *p == '\t' || *p == ',') p++;
-    if (!*p || *p == '\r' || *p == '\n' || *p == '#') return false;
-    char *end = NULL;
-    double v = strtod(p, &end);
-    if (end == p || !isfinite(v)) return false;
-    *out = clamp_value(v);
-    *rest = end;
-    return true;
-}
-
-static void read_legacy_file(double *island, double *bar, bool *haveIsland, bool *haveBar) {
-    FILE *f = fopen(kConfigPath, "r");
-    if (!f) return;
-    char buf[256] = {0};
-    char *ok = fgets(buf, sizeof buf, f);
-    fclose(f);
-    if (!ok) return;
-    const char *p = buf;
-    double first = 0, second = 0;
-    if (!parse_number(p, &p, &first)) return;
-    *island = first;
-    *haveIsland = true;
-    if (parse_number(p, &p, &second)) {
-        *bar = second;
-        *haveBar = true;
-    }
 }
 
 static bool pref_number(CFStringRef key, double *out) {
@@ -119,13 +87,6 @@ static void load_config(void) {
     double island = NAN, bar = NAN;
     bool haveIsland = pref_number(CFSTR("islandOffset"), &island);
     bool haveBar = pref_number(CFSTR("barOffset"), &bar);
-    if (!haveIsland || !haveBar) {
-        double fileIsland = NAN, fileBar = NAN;
-        bool fileHaveIsland = false, fileHaveBar = false;
-        read_legacy_file(&fileIsland, &fileBar, &fileHaveIsland, &fileHaveBar);
-        if (!haveIsland && fileHaveIsland) { island = fileIsland; haveIsland = true; }
-        if (!haveBar && fileHaveBar) { bar = fileBar; haveBar = true; }
-    }
     if (!haveIsland) island = 0.0;
     if (!haveBar) bar = island;
     gIslandOffset = clamp_value(island);
