@@ -21,15 +21,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <math.h>
-#include <stdarg.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static const char *kDomain = "com.idroid.islandoffset";
-static const char *kLogPath = "/var/mobile/Media/iDroidIslandOffset.log";
-static const char *kChangedNote = "com.idroid.islandoffset.changed";
 
 static double gIslandOffset = 0.0;
 static double gBarOffset = 0.0;
@@ -38,17 +32,6 @@ struct Box { double x, y, width, height; };
 
 static struct Box (*gOrigFrame)(id, SEL, struct Box);
 static id (*gOrigSetup)(id, SEL, id);
-
-static void log_line(const char *fmt, ...) {
-    FILE *f = fopen(kLogPath, "a");
-    if (!f) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
-}
 
 static double clamp_value(double v) {
     if (!isfinite(v)) return 0;
@@ -100,7 +83,6 @@ static void load_config(void) {
 static void prefs_changed(CFNotificationCenterRef center, void *observer, CFStringRef name,
                           const void *object, CFDictionaryRef info) {
     load_config();
-    log_line("prefs island=%.2f bar=%.2f", gIslandOffset, gBarOffset);
 }
 
 static struct Box adjusted_frame(id self, SEL cmd, struct Box bounds) {
@@ -137,7 +119,6 @@ static void apply_bar_offset(id provider) {
     SEL selConstant = sel_registerName("constant");
     SEL selSetConstant = sel_registerName("setConstant:");
 
-    int changed = 0;
     for (id c in constraints) {
         id first = ((id (*)(id, SEL))objc_msgSend)(c, selFirstItem);
         long fa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selFirstAttr);
@@ -155,10 +136,7 @@ static void apply_bar_offset(id provider) {
         if (!hit) continue;
         double cur = ((double (*)(id, SEL))objc_msgSend)(c, selConstant);
         ((void (*)(id, SEL, double))objc_msgSend)(c, selSetConstant, cur + delta);
-        changed++;
-        log_line("bar constraint: %.2f -> %.2f", cur, cur + delta);
     }
-    log_line("bar applied=%.2f guide=%d changed=%d", gBarOffset, guide != nil, changed);
 }
 
 static id adjusted_setup(id self, SEL cmd, id view) {
@@ -172,10 +150,7 @@ static void *replace_method(Class cls, const char *name, const char *type, IMP r
     Method method = class_getInstanceMethod(cls, sel_registerName(name));
     if (!method) return NULL;
     const char *encoding = method_getTypeEncoding(method);
-    if (type && (!encoding || strcmp(encoding, type) != 0)) {
-        log_line("skip %s.%s: encoding %s", class_getName(cls), name, encoding ?: "(null)");
-        return NULL;
-    }
+    if (type && (!encoding || strcmp(encoding, type) != 0)) return NULL;
     return (void *)method_setImplementation(method, replacement);
 }
 
@@ -197,8 +172,4 @@ __attribute__((constructor)) static void init_islandoffset(void) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
         prefs_changed, CFSTR("com.idroid.islandoffset.changed"), NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately);
-
-    log_line("loaded island=%.2f bar=%.2f controller=%d frameHooked=%d split=%d setupHooked=%d",
-             gIslandOffset, gBarOffset, controller != nil,
-             gOrigFrame != NULL, dynamicSplit != nil, gOrigSetup != NULL);
 }
