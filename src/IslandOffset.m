@@ -3,9 +3,9 @@
 // Moves iDroid's iOS Dynamic Island vertically in SpringBoard.
 //
 // iDroid installs its own SpringBoard hooks from /usr/libexec/idroid-status-bar.dylib.
-// This tweak loads after it and wraps the two layout values that position the island:
-//   - SBUISystemApertureLayoutMetrics -minimumScreenEdgeInsets  (top of sensor region)
-//   - UISDisplaySingleRectShape -rect                           (top exclusion area)
+// This tweak loads after it and wraps the values that position the island:
+//   - SBSystemApertureViewController -_frameForSensorRegionInBounds:  (sensor region / island frame)
+//   - UISDisplaySingleRectShape -rect                                 (top exclusion area)
 //
 // Preferences (com.idroid.islandoffset):
 //   islandOffset  double, points, negative = up (default 0)
@@ -29,10 +29,9 @@ static const char *kChangedNote = "com.idroid.islandoffset.changed";
 static double gIslandOffset = 0.0;
 static double gBarOffset = 0.0;
 
-struct Insets { double top, leading, bottom, trailing; };
 struct Box { double x, y, width, height; };
 
-static struct Insets (*gOrigInsets)(id, SEL);
+static struct Box (*gOrigFrame)(id, SEL, struct Box);
 static struct Box (*gOrigRect)(id, SEL);
 
 static void log_line(const char *fmt, ...) {
@@ -99,9 +98,9 @@ static void prefs_changed(CFNotificationCenterRef center, void *observer, CFStri
     log_line("prefs island=%.2f bar=%.2f", gIslandOffset, gBarOffset);
 }
 
-static struct Insets adjusted_insets(id self, SEL cmd) {
-    struct Insets value = gOrigInsets(self, cmd);
-    if (gIslandOffset != 0) value.top += gIslandOffset;
+static struct Box adjusted_frame(id self, SEL cmd, struct Box bounds) {
+    struct Box value = gOrigFrame(self, cmd, bounds);
+    if (gIslandOffset != 0) value.y += gIslandOffset;
     return value;
 }
 
@@ -130,11 +129,13 @@ static void *replace_method(Class cls, const char *name, const char *type, IMP r
 __attribute__((constructor)) static void init_islandoffset(void) {
     load_config();
 
-    Class metrics = objc_getClass("SBUISystemApertureLayoutMetrics");
+    Class controller = objc_getClass("SBSystemApertureViewController");
     Class shape = objc_getClass("UISDisplaySingleRectShape");
 
-    gOrigInsets = (struct Insets (*)(id, SEL))replace_method(metrics, "minimumScreenEdgeInsets",
-        "{NSDirectionalEdgeInsets=dddd}16@0:8", (IMP)adjusted_insets);
+    gOrigFrame = (struct Box (*)(id, SEL, struct Box))replace_method(controller,
+        "_frameForSensorRegionInBounds:",
+        "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+        (IMP)adjusted_frame);
     gOrigRect = (struct Box (*)(id, SEL))replace_method(shape, "rect",
         "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", (IMP)adjusted_rect);
 
@@ -142,7 +143,7 @@ __attribute__((constructor)) static void init_islandoffset(void) {
         prefs_changed, CFSTR("com.idroid.islandoffset.changed"), NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately);
 
-    log_line("loaded island=%.2f bar=%.2f metrics=%d shape=%d insetHooked=%d rectHooked=%d",
-             gIslandOffset, gBarOffset, metrics != nil, shape != nil,
-             gOrigInsets != NULL, gOrigRect != NULL);
+    log_line("loaded island=%.2f bar=%.2f controller=%d shape=%d frameHooked=%d rectHooked=%d",
+             gIslandOffset, gBarOffset, controller != nil, shape != nil,
+             gOrigFrame != NULL, gOrigRect != NULL);
 }
