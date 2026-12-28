@@ -57,14 +57,14 @@ def main():
     entry = (root / 'packaging/islandoffset/IslandOffsetPrefs.plist').read_bytes()
     dylib = dylib_path.read_bytes()
     entries = [
-        ('./var/jb/Library/MobileSubstrate/DynamicLibraries/IslandOffset.dylib', dylib, 0o755),
-        ('./var/jb/Library/MobileSubstrate/DynamicLibraries/IslandOffset.plist', plist, 0o644),
-        ('./var/jb/Library/PreferenceLoader/Preferences/IslandOffsetPrefs.plist', entry, 0o644),
+        ('./Library/MobileSubstrate/DynamicLibraries/IslandOffset.dylib', dylib, 0o755),
+        ('./Library/MobileSubstrate/DynamicLibraries/IslandOffset.plist', plist, 0o644),
+        ('./Library/PreferenceLoader/Preferences/IslandOffsetPrefs.plist', entry, 0o644),
     ]
     for path in sorted(bundle_dir.rglob('*')):
         if path.is_file():
             rel = path.relative_to(bundle_dir).as_posix()
-            entries.append((f'./var/jb/Library/PreferenceBundles/IslandOffsetPrefs.bundle/{rel}',
+            entries.append((f'./Library/PreferenceBundles/IslandOffsetPrefs.bundle/{rel}',
                             path.read_bytes(), 0o755 if rel == 'IslandOffsetPrefs' else 0o644))
     control_tar = tar_gz([('./control', control, 0o644)])
     data_tar = tar_gz(entries, with_dirs=True)
@@ -72,7 +72,7 @@ def main():
            + ar_member('control.tar.gz', control_tar) + ar_member('data.tar.gz', data_tar))
     out_dir.mkdir(parents=True, exist_ok=True)
     version = next(line.split(':', 1)[1].strip() for line in control.decode().splitlines() if line.startswith('Version:'))
-    out = out_dir / f'dev.idroid.islandoffset_{version}_iphoneos-arm64.deb'
+    out = out_dir / f'dev.idroid.islandoffset_{version}_iphoneos-arm64e.deb'
     out.write_bytes(deb)
     print(f'wrote {out} ({len(deb)} bytes)')
 

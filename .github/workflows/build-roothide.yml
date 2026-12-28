@@ -1,0 +1,128 @@
+name: build-roothide
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'preferenceloader/**'
+      - 'src/IslandOffset.m'
+      - 'prefs/IslandOffsetPrefs.m'
+      - 'packaging/islandoffset/**'
+      - 'scripts/build_islandoffset_deb.py'
+      - '.github/workflows/build-roothide.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  preferenceloader:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      THEOS: ${{ github.workspace }}/.ci/theos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out RootHide Theos
+        uses: actions/checkout@v4
+        with:
+          repository: roothide/theos
+          ref: master
+          path: .ci/theos
+          submodules: recursive
+
+      - name: Install build tools
+        run: brew install ldid dpkg make xz
+
+      - name: Install iPhoneOS 16.5 SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          archive="$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
+          gh release download master-146e41f -R theos/sdks -p iPhoneOS16.5.sdk.tar.xz -O "$archive"
+          tar -xJf "$archive" -C "$THEOS/sdks"
+          rm -f "$archive"
+
+      - name: Build PreferenceLoader (RootHide)
+        working-directory: preferenceloader
+        run: |
+          set -euo pipefail
+          gmake clean || true
+          gmake package FINALPACKAGE=1
+          pkg="$(cat .theos/last_package)"
+          echo "package=$pkg"
+          dpkg-deb -f "$pkg"
+          arch="$(dpkg-deb -f "$pkg" Architecture)"
+          test "$arch" = "iphoneos-arm64e"
+          tmp="$(mktemp -d)"
+          dpkg-deb -x "$pkg" "$tmp"
+          if grep -R -a -q '/var/jb' "$tmp"; then
+            echo "::error::RootHide package still references /var/jb"
+            grep -R -a -l '/var/jb' "$tmp" || true
+            exit 1
+          fi
+          out="$RUNNER_TEMP/dist-preferenceloader"
+          mkdir -p "$out"
+          cp "$pkg" "$out/"
+          (cd "$out" && shasum -a 256 "$(basename "$pkg")" > "$(basename "$pkg").sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preferenceloader-roothide
+          path: ${{ runner.temp }}/dist-preferenceloader/
+          if-no-files-found: error
+
+  islandoffset:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build arm64e dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -framework Foundation -lobjc -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/TweakInject/IslandOffset.dylib -o IslandOffset.dylib src/IslandOffset.m
+          codesign --force --sign - --timestamp=none IslandOffset.dylib
+          lipo -info IslandOffset.dylib
+          if strings IslandOffset.dylib | grep -q '/var/jb'; then
+            echo "::error::IslandOffset.dylib references /var/jb"
+            exit 1
+          fi
+
+      - name: Build preference bundle
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p build/prefs/IslandOffsetPrefs.bundle
+          cp packaging/islandoffset/IslandOffsetPrefs-Info.plist build/prefs/IslandOffsetPrefs.bundle/Info.plist
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -fobjc-arc -bundle -O2 -framework UIKit -framework Foundation -lobjc -Wl,-undefined,dynamic_lookup -o build/prefs/IslandOffsetPrefs.bundle/IslandOffsetPrefs prefs/IslandOffsetPrefs.m
+          codesign --force --sign - --timestamp=none build/prefs/IslandOffsetPrefs.bundle/IslandOffsetPrefs
+          file build/prefs/IslandOffsetPrefs.bundle/IslandOffsetPrefs
+
+      - name: Build deb
+        run: |
+          set -euo pipefail
+          python3 scripts/build_islandoffset_deb.py IslandOffset.dylib build/prefs/IslandOffsetPrefs.bundle dist
+          pkg="$(ls dist/*.deb)"
+          dpkg-deb -f "$pkg"
+          test "$(dpkg-deb -f "$pkg" Architecture)" = "iphoneos-arm64e"
+          tmp="$(mktemp -d)"
+          dpkg-deb -x "$pkg" "$tmp"
+          if grep -R -a -q '/var/jb' "$tmp"; then
+            echo "::error::IslandOffset package references /var/jb"
+            grep -R -a -l '/var/jb' "$tmp" || true
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/dist-islandoffset"
+          cp "$pkg" "$RUNNER_TEMP/dist-islandoffset/"
+          (cd "$RUNNER_TEMP/dist-islandoffset" && shasum -a 256 "$(basename "$pkg")" > "$(basename "$pkg").sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: islandoffset-roothide
+          path: ${{ runner.temp }}/dist-islandoffset/
+          if-no-files-found: error

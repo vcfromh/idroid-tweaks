@@ -1,7 +1,7 @@
 Package: dev.idroid.islandoffset
 Name: Dynamic Island Offset
-Version: 1.2.0
-Architecture: iphoneos-arm64
+Version: 1.2.0-1
+Architecture: iphoneos-arm64e
 Description: Fine-tune the vertical position of iDroid's iOS Dynamic Island, with a PreferenceLoader settings pane.
 Maintainer: local
 Author: local
