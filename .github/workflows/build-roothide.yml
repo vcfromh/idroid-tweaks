@@ -59,11 +59,7 @@ jobs:
           test "$arch" = "iphoneos-arm64e"
           tmp="$(mktemp -d)"
           dpkg-deb -x "$pkg" "$tmp"
-          if grep -R -a -q '/var/jb' "$tmp"; then
-            echo "::error::RootHide package still references /var/jb"
-            grep -R -a -l '/var/jb' "$tmp" || true
-            exit 1
-          fi
+          python3 -c 'import pathlib,sys; bad=[str(p) for p in pathlib.Path(sys.argv[1]).rglob("*") if p.is_file() and b"/var/jb" in p.read_bytes()]; print("\n".join(bad), file=sys.stderr) if bad else None; sys.exit(1 if bad else 0)' "$tmp"
           out="$RUNNER_TEMP/dist-preferenceloader"
           mkdir -p "$out"
           cp "$pkg" "$out/"
@@ -81,6 +77,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install build tools
+        run: brew install dpkg
+
       - name: Build arm64e dylib
         run: |
           set -euo pipefail
@@ -88,10 +87,7 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -isysroot "$SDK" -dynamiclib -O2 -framework Foundation -lobjc -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/TweakInject/IslandOffset.dylib -o IslandOffset.dylib src/IslandOffset.m
           codesign --force --sign - --timestamp=none IslandOffset.dylib
           lipo -info IslandOffset.dylib
-          if strings IslandOffset.dylib | grep -q '/var/jb'; then
-            echo "::error::IslandOffset.dylib references /var/jb"
-            exit 1
-          fi
+          python3 -c 'import pathlib,sys; sys.exit(1 if b"/var/jb" in pathlib.Path("IslandOffset.dylib").read_bytes() else 0)'
 
       - name: Build preference bundle
         run: |
@@ -112,11 +108,7 @@ jobs:
           test "$(dpkg-deb -f "$pkg" Architecture)" = "iphoneos-arm64e"
           tmp="$(mktemp -d)"
           dpkg-deb -x "$pkg" "$tmp"
-          if grep -R -a -q '/var/jb' "$tmp"; then
-            echo "::error::IslandOffset package references /var/jb"
-            grep -R -a -l '/var/jb' "$tmp" || true
-            exit 1
-          fi
+          python3 -c 'import pathlib,sys; bad=[str(p) for p in pathlib.Path(sys.argv[1]).rglob("*") if p.is_file() and b"/var/jb" in p.read_bytes()]; print("\n".join(bad), file=sys.stderr) if bad else None; sys.exit(1 if bad else 0)' "$tmp"
           mkdir -p "$RUNNER_TEMP/dist-islandoffset"
           cp "$pkg" "$RUNNER_TEMP/dist-islandoffset/"
           (cd "$RUNNER_TEMP/dist-islandoffset" && shasum -a 256 "$(basename "$pkg")" > "$(basename "$pkg").sha256")
