@@ -3,14 +3,16 @@
 // Moves iDroid's iOS Dynamic Island and status bar vertically in SpringBoard.
 //
 // iDroid installs its own SpringBoard hooks from /usr/libexec/idroid-status-bar.dylib.
-// This tweak loads after it and wraps:
-//   - SBSystemApertureViewController -_frameForSensorRegionInBounds:  (island frame)   -> islandOffset
-//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (status bar cutout) -> barOffset
+// This tweak wraps:
+//   - SBSystemApertureViewController -minimumSensorRegionFrame       (primary island container basis) -> islandOffset
+//   - SBSystemApertureViewController -_frameForSensorRegionInBounds: (sensor region frame)          -> islandOffset
+//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (status bar cutout / row)    -> barOffset
 //
-// On iOS 27 the status bar's vertical position comes from the "cutout" layout guide
-// (top = view.top + exclusionArea.y, height = exclusionArea.height) which the
-// DynamicSplit provider builds in -setupInContainerView:. Shifting that top constraint
-// moves the clock / signal / battery row; it does not touch the island.
+// On iOS 27 the primary SystemAperture container is laid out from
+// minimumSensorRegionFrame and _portraitFrameForPrimaryContainerViewInBounds:withPreferredEdgeOutsets:layoutDirection:.
+// The older _frameForSensorRegionInBounds: hook alone only moves the sensor-region subview.
+// Status bar items are centered on mainRegionsLayoutGuide and the cutout guide is anchored
+// to the top exclusion area; both constraints are shifted for barOffset.
 //
 // Preferences (com.idroid.islandoffset):
 //   islandOffset  double, points, negative = up (default 0)
@@ -31,6 +33,7 @@ static double gBarOffset = 0.0;
 struct Box { double x, y, width, height; };
 
 static struct Box (*gOrigFrame)(id, SEL, struct Box);
+static struct Box (*gOrigMinFrame)(id, SEL);
 static id (*gOrigSetup)(id, SEL, id);
 
 static double clamp_value(double v) {
@@ -42,7 +45,28 @@ static double clamp_value(double v) {
 
 static bool pref_number(CFStringRef key, double *out) {
     CFPropertyListRef value = CFPreferencesCopyAppValue(key, CFSTR("com.idroid.islandoffset"));
-    if (!value) return false;
+    if (!value) {
+        // SpringBoard can miss the mobile user's cfprefsd domain; read the same file the
+        // PreferenceLoader pane writes as a fallback.
+        NSDictionary *filePrefs = [NSDictionary dictionaryWithContentsOfFile:
+            @"/var/mobile/Library/Preferences/com.idroid.islandoffset.plist"];
+        id fv = filePrefs[(NSString *)key];
+        if (!fv) return false;
+        if ([fv isKindOfClass:[NSNumber class]]) {
+            double d = [fv doubleValue];
+            if (!isfinite(d)) return false;
+            *out = clamp_value(d);
+            return true;
+        }
+        if ([fv isKindOfClass:[NSString class]]) {
+            double d = 0;
+            NSScanner *sc = [NSScanner scannerWithString:fv];
+            if (![sc scanDouble:&d] || !isfinite(d)) return false;
+            *out = clamp_value(d);
+            return true;
+        }
+        return false;
+    }
     bool ok = false;
     if (CFGetTypeID(value) == CFNumberGetTypeID()) {
         double d = 0;
@@ -91,23 +115,23 @@ static struct Box adjusted_frame(id self, SEL cmd, struct Box bounds) {
     return value;
 }
 
-// NSLayoutAttributeTop == 3 (NSLayoutConstraint.h); kept numeric so this dylib
-// does not need to link UIKit.
-enum { kAttrTop = 3 };
+static struct Box adjusted_min_frame(id self, SEL cmd) {
+    struct Box value = gOrigMinFrame(self, cmd);
+    if (gIslandOffset != 0) value.y += gIslandOffset;
+    return value;
+}
 
-static void apply_bar_offset(id provider) {
-    if (gBarOffset == 0) return;
-    SEL selGuide = sel_registerName("cutoutLayoutGuide");
-    if (![provider respondsToSelector:selGuide]) return;
-    id guide = ((id (*)(id, SEL))objc_msgSend)(provider, selGuide);
+// NSLayoutAttributeTop == 3, NSLayoutAttributeCenterY == 10 (NSLayoutConstraint.h);
+// kept numeric so this dylib does not need to link UIKit.
+enum { kAttrTop = 3, kAttrCenterY = 10 };
+
+static void adjust_guide_constraints(id guide, long attr, double delta) {
     if (!guide) return;
-
     SEL selOwning = sel_registerName("owningView");
     id owning = [guide respondsToSelector:selOwning]
         ? ((id (*)(id, SEL))objc_msgSend)(guide, selOwning)
         : nil;
     if (!owning) return;
-
     SEL selConstraints = sel_registerName("constraints");
     NSArray *constraints = ((id (*)(id, SEL))objc_msgSend)(owning, selConstraints);
     if (![constraints isKindOfClass:[NSArray class]]) return;
@@ -124,18 +148,31 @@ static void apply_bar_offset(id provider) {
         long fa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selFirstAttr);
         id second = ((id (*)(id, SEL))objc_msgSend)(c, selSecondItem);
         long sa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selSecondAttr);
-        BOOL hit = NO;
-        double delta = 0;
-        if (first == guide && fa == kAttrTop) {
-            hit = YES;
-            delta = gBarOffset;          // guide.top = other.top + constant
-        } else if (second == guide && sa == kAttrTop) {
-            hit = YES;
-            delta = -gBarOffset;         // other.top = guide.top + constant
-        }
+        BOOL hit = (first == guide && fa == attr) || (second == guide && sa == attr);
         if (!hit) continue;
         double cur = ((double (*)(id, SEL))objc_msgSend)(c, selConstant);
         ((void (*)(id, SEL, double))objc_msgSend)(c, selSetConstant, cur + delta);
+    }
+}
+
+static void apply_bar_offset(id provider) {
+    if (gBarOffset == 0) return;
+
+    id cutout = [provider respondsToSelector:sel_registerName("cutoutLayoutGuide")]
+        ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("cutoutLayoutGuide"))
+        : nil;
+    if (cutout) {
+        adjust_guide_constraints(cutout, kAttrTop, gBarOffset);
+    }
+
+    // New SpringBoard centers the status bar row on mainRegionsLayoutGuide:
+    // item.centerY = mainRegions.centerY + constant. Shift those constraints too;
+    // moving only the cutout guide does not move the clock/icons row.
+    id mainRegions = [provider respondsToSelector:sel_registerName("mainRegionsLayoutGuide")]
+        ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("mainRegionsLayoutGuide"))
+        : nil;
+    if (mainRegions) {
+        adjust_guide_constraints(mainRegions, kAttrCenterY, gBarOffset);
     }
 }
 
@@ -160,6 +197,10 @@ __attribute__((constructor)) static void init_islandoffset(void) {
     Class controller = objc_getClass("SBSystemApertureViewController");
     Class dynamicSplit = objc_getClass("STUIStatusBarVisualProvider_DynamicSplit");
 
+    gOrigMinFrame = (struct Box (*)(id, SEL))replace_method(controller,
+        "minimumSensorRegionFrame",
+        "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8",
+        (IMP)adjusted_min_frame);
     gOrigFrame = (struct Box (*)(id, SEL, struct Box))replace_method(controller,
         "_frameForSensorRegionInBounds:",
         "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
