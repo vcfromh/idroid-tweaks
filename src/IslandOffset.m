@@ -6,13 +6,17 @@
 // This tweak wraps:
 //   - SBSystemApertureViewController -minimumSensorRegionFrame       (primary island container basis) -> islandOffset
 //   - SBSystemApertureViewController -_frameForSensorRegionInBounds: (sensor region frame)          -> islandOffset
-//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (status bar cutout / row)    -> barOffset
+//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (status bar cutout guide)    -> barOffset
 //
 // On iOS 27 the primary SystemAperture container is laid out from
 // minimumSensorRegionFrame and _portraitFrameForPrimaryContainerViewInBounds:withPreferredEdgeOutsets:layoutDirection:.
 // The older _frameForSensorRegionInBounds: hook alone only moves the sensor-region subview.
-// Status bar items are centered on mainRegionsLayoutGuide and the cutout guide is anchored
-// to the top exclusion area; both constraints are shifted for barOffset.
+// Status bar items are centered on mainRegionsLayoutGuide, whose bottom is anchored to
+// cutoutLayoutGuide.bottom. Moving the cutout guide top shifts the shared guide and both
+// status bar regions once. Do not also edit the item centerY constraints: SpringBoard
+// recalculates the leading clock constraint (_leadingCenterYConstraint) on data/avoidance
+// updates, while the trailing icon constraint keeps the manual delta, so the right side
+// ends up shifted twice.
 //
 // Preferences (com.idroid.islandoffset):
 //   islandOffset  double, points, negative = up (default 0)
@@ -121,9 +125,9 @@ static struct Box adjusted_min_frame(id self, SEL cmd) {
     return value;
 }
 
-// NSLayoutAttributeTop == 3, NSLayoutAttributeCenterY == 10 (NSLayoutConstraint.h);
-// kept numeric so this dylib does not need to link UIKit.
-enum { kAttrTop = 3, kAttrCenterY = 10 };
+// NSLayoutAttributeTop == 3 (NSLayoutConstraint.h); kept numeric so this dylib
+// does not need to link UIKit.
+enum { kAttrTop = 3 };
 
 static void adjust_guide_constraints(id guide, long attr, double delta) {
     if (!guide) return;
@@ -148,10 +152,14 @@ static void adjust_guide_constraints(id guide, long attr, double delta) {
         long fa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selFirstAttr);
         id second = ((id (*)(id, SEL))objc_msgSend)(c, selSecondItem);
         long sa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selSecondAttr);
-        BOOL hit = (first == guide && fa == attr) || (second == guide && sa == attr);
-        if (!hit) continue;
+        BOOL firstHit = (first == guide && fa == attr);
+        BOOL secondHit = (second == guide && sa == attr);
+        if (!firstHit && !secondHit) continue;
+        // first.attr = second.attr + constant: the constant moves with the guide
+        // when the guide is firstItem, and against it when the guide is secondItem.
+        double change = firstHit ? delta : -delta;
         double cur = ((double (*)(id, SEL))objc_msgSend)(c, selConstant);
-        ((void (*)(id, SEL, double))objc_msgSend)(c, selSetConstant, cur + delta);
+        ((void (*)(id, SEL, double))objc_msgSend)(c, selSetConstant, cur + change);
     }
 }
 
@@ -163,16 +171,6 @@ static void apply_bar_offset(id provider) {
         : nil;
     if (cutout) {
         adjust_guide_constraints(cutout, kAttrTop, gBarOffset);
-    }
-
-    // New SpringBoard centers the status bar row on mainRegionsLayoutGuide:
-    // item.centerY = mainRegions.centerY + constant. Shift those constraints too;
-    // moving only the cutout guide does not move the clock/icons row.
-    id mainRegions = [provider respondsToSelector:sel_registerName("mainRegionsLayoutGuide")]
-        ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("mainRegionsLayoutGuide"))
-        : nil;
-    if (mainRegions) {
-        adjust_guide_constraints(mainRegions, kAttrCenterY, gBarOffset);
     }
 }
 
