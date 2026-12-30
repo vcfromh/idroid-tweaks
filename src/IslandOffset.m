@@ -6,26 +6,32 @@
 // This tweak wraps:
 //   - SBSystemApertureViewController -minimumSensorRegionFrame       (primary island container basis) -> islandOffset
 //   - SBSystemApertureViewController -_frameForSensorRegionInBounds: (sensor region frame)          -> islandOffset
-//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (status bar cutout guide)    -> barOffset
+//   - STUIStatusBarVisualProvider_DynamicSplit -setupInContainerView: (binds status bar regions)   -> barOffset
+//   - STUIStatusBarVisualProvider_DynamicSplit -dataUpdated:
+//   - STUIStatusBarVisualProvider_DynamicSplit -avoidanceFrameUpdatedFromFrame:withAnimationSettings:options:
 //
 // On iOS 27 the primary SystemAperture container is laid out from
 // minimumSensorRegionFrame and _portraitFrameForPrimaryContainerViewInBounds:withPreferredEdgeOutsets:layoutDirection:.
 // The older _frameForSensorRegionInBounds: hook alone only moves the sensor-region subview.
-// Status bar items are centered on mainRegionsLayoutGuide, whose bottom is anchored to
-// cutoutLayoutGuide.bottom. Moving the cutout guide top shifts the shared guide and both
-// status bar regions once. Do not also edit the item centerY constraints: SpringBoard
-// recalculates the leading clock constraint (_leadingCenterYConstraint) on data/avoidance
-// updates, while the trailing icon constraint keeps the manual delta, so the right side
-// ends up shifted twice.
+//
+// The status bar leading (clock) and trailing (icons) regions are both constrained with
+// item.centerY = mainRegionsLayoutGuide.centerY + constant. SpringBoard recalculates the
+// leading constraint's constant in -dataUpdated: and
+// -avoidanceFrameUpdatedFromFrame:withAnimationSettings:options:, and rewrites the
+// cutout center/width constraints in the latter. Do not rely on a one-time change to
+// cutoutLayoutGuide.top or mainRegionsLayoutGuide.bottom; instead track both region
+// centerY constraints, keep their SpringBoard-authored base constants, and replay
+// base + barOffset idempotently from those two update paths and from prefs_changed.
 //
 // Preferences (com.idroid.islandoffset):
 //   islandOffset  double, points, negative = up (default 0)
 //   barOffset     double, optional; defaults to islandOffset (default 0)
-// Changes take effect after a SpringBoard restart.
+// Changes are replayed to the existing status bar constraints immediately.
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -39,6 +45,20 @@ struct Box { double x, y, width, height; };
 static struct Box (*gOrigFrame)(id, SEL, struct Box);
 static struct Box (*gOrigMinFrame)(id, SEL);
 static id (*gOrigSetup)(id, SEL, id);
+static void (*gOrigDataUpdated)(id, SEL, id);
+static void (*gOrigAvoidanceUpdated)(id, SEL, struct Box, id, unsigned long);
+
+// NSLayoutAttributeCenterY == 10 (NSLayoutConstraint.h); kept numeric so this dylib
+// does not need to link UIKit.
+enum { kAttrCenterY = 10, kMaxTrackedConstraints = 8 };
+
+// Strong references keep the tracked guide/constraints alive across callbacks; the
+// owningView is always re-read from the guide (UILayoutGuide clears it on teardown),
+// so a stale provider cannot leave us writing to a dead hierarchy.
+static id gMainRegionsGuide = nil;
+static int gTrackedCount = 0;
+static id gTrackedConstraint[kMaxTrackedConstraints];
+static double gTrackedBase[kMaxTrackedConstraints];
 
 static double clamp_value(double v) {
     if (!isfinite(v)) return 0;
@@ -108,11 +128,6 @@ static void load_config(void) {
     gBarOffset = clamp_value(bar);
 }
 
-static void prefs_changed(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                          const void *object, CFDictionaryRef info) {
-    load_config();
-}
-
 static struct Box adjusted_frame(id self, SEL cmd, struct Box bounds) {
     struct Box value = gOrigFrame(self, cmd, bounds);
     if (gIslandOffset != 0) value.y += gIslandOffset;
@@ -125,59 +140,174 @@ static struct Box adjusted_min_frame(id self, SEL cmd) {
     return value;
 }
 
-// NSLayoutAttributeTop == 3 (NSLayoutConstraint.h); kept numeric so this dylib
-// does not need to link UIKit.
-enum { kAttrTop = 3 };
+static void retain_obj(id obj) {
+    if (obj) ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("retain"));
+}
 
-static void adjust_guide_constraints(id guide, long attr, double delta) {
-    if (!guide) return;
+static void release_obj(id obj) {
+    if (obj) ((void (*)(id, SEL))objc_msgSend)(obj, sel_registerName("release"));
+}
+
+static id guide_owning_view(id guide) {
+    if (!guide) return nil;
     SEL selOwning = sel_registerName("owningView");
-    id owning = [guide respondsToSelector:selOwning]
-        ? ((id (*)(id, SEL))objc_msgSend)(guide, selOwning)
-        : nil;
+    if (![guide respondsToSelector:selOwning]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(guide, selOwning);
+}
+
+static void clear_bar_tracking(void) {
+    for (int i = 0; i < gTrackedCount; i++) {
+        release_obj(gTrackedConstraint[i]);
+        gTrackedConstraint[i] = nil;
+        gTrackedBase[i] = 0;
+    }
+    gTrackedCount = 0;
+    if (gMainRegionsGuide) {
+        release_obj(gMainRegionsGuide);
+        gMainRegionsGuide = nil;
+    }
+}
+
+static void set_tracked_constant(int i, double value) {
+    id c = gTrackedConstraint[i];
+    if (!c) return;
+    ((void (*)(id, SEL, double))objc_msgSend)(c, sel_registerName("setConstant:"), value);
+}
+
+static bool tracked_constraint_valid(int i) {
+    id c = gTrackedConstraint[i];
+    if (!c || !gMainRegionsGuide) return false;
+    id second = ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("secondItem"));
+    long attr = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, sel_registerName("secondAttribute"));
+    return second == gMainRegionsGuide && attr == kAttrCenterY;
+}
+
+// Called before SpringBoard's own update methods: remove our delta so a constant that
+// SpringBoard rewrites is observed as its clean base value.
+static void restore_bar_baseline(void) {
+    if (!gMainRegionsGuide || gTrackedCount == 0) return;
+    if (!guide_owning_view(gMainRegionsGuide)) {
+        clear_bar_tracking();
+        return;
+    }
+    for (int i = 0; i < gTrackedCount; i++) {
+        if (tracked_constraint_valid(i)) set_tracked_constant(i, gTrackedBase[i]);
+    }
+}
+
+// Apply barOffset from the stored clean bases. Used for prefs_changed replay; never
+// reads the current constant as a base, so repeated preference notifications cannot drift.
+static void apply_bar_from_baseline(bool layoutNow) {
+    if (!gMainRegionsGuide || gTrackedCount == 0) return;
+    id owning = guide_owning_view(gMainRegionsGuide);
+    if (!owning) {
+        clear_bar_tracking();
+        return;
+    }
+
+    for (int i = 0; i < gTrackedCount; i++) {
+        if (!tracked_constraint_valid(i)) continue;
+        set_tracked_constant(i, gTrackedBase[i] + gBarOffset);
+    }
+
+    ((void (*)(id, SEL))objc_msgSend)(owning, sel_registerName("setNeedsLayout"));
+    if (layoutNow) {
+        ((void (*)(id, SEL))objc_msgSend)(owning, sel_registerName("layoutIfNeeded"));
+    }
+}
+
+// Re-read SpringBoard-authored base constants after its update and apply barOffset
+// exactly once from the stored base. Called only after restore_bar_baseline() ran before
+// SpringBoard's update, so the read-back value is the clean base.
+static void sync_and_apply_bar_offset(bool layoutNow) {
+    if (!gMainRegionsGuide || gTrackedCount == 0) return;
+    if (!guide_owning_view(gMainRegionsGuide)) {
+        clear_bar_tracking();
+        return;
+    }
+
+    SEL selConstant = sel_registerName("constant");
+    for (int i = 0; i < gTrackedCount; i++) {
+        if (!tracked_constraint_valid(i)) continue;
+        gTrackedBase[i] = ((double (*)(id, SEL))objc_msgSend)(gTrackedConstraint[i], selConstant);
+    }
+    apply_bar_from_baseline(layoutNow);
+}
+
+// Bind to the current DynamicSplit provider instance. Both leading (clock) and trailing
+// (signal/battery) constraints are the ones whose secondItem is mainRegionsLayoutGuide
+// and secondAttribute is centerY; mainRegionsLayoutGuide.bottom is intentionally untouched
+// (it is tied to cutoutLayoutGuide.bottom alongside a fixed height constraint).
+static void install_bar_tracking(id provider) {
+    clear_bar_tracking();
+
+    SEL selMainRegions = sel_registerName("mainRegionsLayoutGuide");
+    if (!provider || ![provider respondsToSelector:selMainRegions]) return;
+    id guide = ((id (*)(id, SEL))objc_msgSend)(provider, selMainRegions);
+    if (!guide) return;
+    id owning = guide_owning_view(guide);
     if (!owning) return;
+
     SEL selConstraints = sel_registerName("constraints");
     NSArray *constraints = ((id (*)(id, SEL))objc_msgSend)(owning, selConstraints);
     if (![constraints isKindOfClass:[NSArray class]]) return;
 
     SEL selFirstItem = sel_registerName("firstItem");
-    SEL selFirstAttr = sel_registerName("firstAttribute");
     SEL selSecondItem = sel_registerName("secondItem");
     SEL selSecondAttr = sel_registerName("secondAttribute");
     SEL selConstant = sel_registerName("constant");
-    SEL selSetConstant = sel_registerName("setConstant:");
+
+    retain_obj(guide);
+    gMainRegionsGuide = guide;
 
     for (id c in constraints) {
+        if (gTrackedCount >= kMaxTrackedConstraints) break;
         id first = ((id (*)(id, SEL))objc_msgSend)(c, selFirstItem);
-        long fa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selFirstAttr);
         id second = ((id (*)(id, SEL))objc_msgSend)(c, selSecondItem);
         long sa = (long)((NSInteger (*)(id, SEL))objc_msgSend)(c, selSecondAttr);
-        BOOL firstHit = (first == guide && fa == attr);
-        BOOL secondHit = (second == guide && sa == attr);
-        if (!firstHit && !secondHit) continue;
-        // first.attr = second.attr + constant: the constant moves with the guide
-        // when the guide is firstItem, and against it when the guide is secondItem.
-        double change = firstHit ? delta : -delta;
-        double cur = ((double (*)(id, SEL))objc_msgSend)(c, selConstant);
-        ((void (*)(id, SEL, double))objc_msgSend)(c, selSetConstant, cur + change);
+        if (second != guide || sa != kAttrCenterY || first == guide) continue;
+        retain_obj(c);
+        gTrackedConstraint[gTrackedCount] = c;
+        gTrackedBase[gTrackedCount] = ((double (*)(id, SEL))objc_msgSend)(c, selConstant);
+        gTrackedCount++;
     }
+
+    if (gTrackedCount > 0) apply_bar_from_baseline(false);
+    else clear_bar_tracking();
 }
 
-static void apply_bar_offset(id provider) {
-    if (gBarOffset == 0) return;
+static void bar_replay_main(void *context) {
+    (void)context;
+    apply_bar_from_baseline(true);
+}
 
-    id cutout = [provider respondsToSelector:sel_registerName("cutoutLayoutGuide")]
-        ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("cutoutLayoutGuide"))
-        : nil;
-    if (cutout) {
-        adjust_guide_constraints(cutout, kAttrTop, gBarOffset);
+static void prefs_changed(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                          const void *object, CFDictionaryRef info) {
+    load_config();
+    if ([NSThread isMainThread]) {
+        apply_bar_from_baseline(true);
+    } else {
+        dispatch_async_f(dispatch_get_main_queue(), NULL, bar_replay_main);
     }
 }
 
 static id adjusted_setup(id self, SEL cmd, id view) {
     id result = gOrigSetup(self, cmd, view);
-    apply_bar_offset(self);
+    install_bar_tracking(self);
     return result;
+}
+
+static void adjusted_data_updated(id self, SEL cmd, id data) {
+    restore_bar_baseline();
+    if (gOrigDataUpdated) gOrigDataUpdated(self, cmd, data);
+    sync_and_apply_bar_offset(false);
+}
+
+static void adjusted_avoidance_updated(id self, SEL cmd, struct Box frame, id settings,
+                                       unsigned long options) {
+    restore_bar_baseline();
+    if (gOrigAvoidanceUpdated) gOrigAvoidanceUpdated(self, cmd, frame, settings, options);
+    sync_and_apply_bar_offset(false);
 }
 
 static void *replace_method(Class cls, const char *name, const char *type, IMP replacement) {
@@ -207,6 +337,14 @@ __attribute__((constructor)) static void init_islandoffset(void) {
         "setupInContainerView:",
         "@24@0:8@16",
         (IMP)adjusted_setup);
+    gOrigDataUpdated = (void (*)(id, SEL, id))replace_method(dynamicSplit,
+        "dataUpdated:",
+        "v24@0:8@16",
+        (IMP)adjusted_data_updated);
+    gOrigAvoidanceUpdated = (void (*)(id, SEL, struct Box, id, unsigned long))replace_method(dynamicSplit,
+        "avoidanceFrameUpdatedFromFrame:withAnimationSettings:options:",
+        "v64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48Q56",
+        (IMP)adjusted_avoidance_updated);
 
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
         prefs_changed, CFSTR("com.idroid.islandoffset.changed"), NULL,
